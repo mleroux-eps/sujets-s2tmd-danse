@@ -78,7 +78,7 @@ const TYPES = {
   impro:   {nom:"Musiques d'improvisation", un:"Musique d'improvisation", court:'Impro', fichier:'audio/*', min:75, max:120},
   analyse: {nom:"Extraits d'analyse musicale", un:"Extrait d'analyse musicale", court:'Analyse', fichier:'audio/*', min:1, max:60}
 };
-const REGLAGES = {nb:{mot:10,photo:6,impro:12,analyse:9}, mx:{mot:2,photo:2,impro:4,analyse:2}, anciens:false, recul:3};
+const REGLAGES = {nb:{mot:10,photo:6,impro:12,analyse:9}, mx:{mot:2,photo:2,impro:4,analyse:2}, anciens:false, recul:3, bloc:1};
 const LETTRES = 'MNPQRSTVWXYZABCDEFGHIJKL';
 const ETATS = {valide:['ok','Validé'], attente:['wa','À valider'], ecarte:['no','Écarté'], ancien:['','Ancien sujet']};
 
@@ -135,13 +135,15 @@ async function charger() {
   const p = Object.fromEntries((par || []).map(r => [r.Cle, {id:r.id, v:json(r.Valeur, null)}]));
   const rg = p.reglages?.v || {};
   D = {
-    acces: acces || [], soi: soi || [], par: p, session: p.session?.v || 2027, gestion: (p.gestion?.v || []).map(mail), lien: p.lien?.v || '',
+    acces: acces || [], soi: soi || [], par: p, session: p.session?.v || 2027, gestion: (p.gestion?.v || []).map(mail), lien: p.lien?.v || '', lieux: p.lieux?.v || {},
     reglages: {...REGLAGES, ...rg, nb:{...REGLAGES.nb, ...rg.nb}, mx:{...REGLAGES.mx, ...rg.mx}},
     sites: (sites || []).map(s => ({...s, jours: json(s.Jours, [])})),
     ouvertures: ouv || [],
     paquets: (paquets || []).map(q => ({...q, sites:(q.Sites || '').split(' ').filter(Boolean), ids:(q.Contenu || '').split(' ').filter(Boolean).map(Number)})).sort((a, b) => a.Jour < b.Jour ? -1 : 1),
     sujets: (sujets || []).map(x => ({...x, piece:pieceId(x.Fichier), pass:json(x.Passages, [])}))
   };
+  D.freres = {};   // un même sujet peut être enregistré deux fois : ancien, puis redéposé
+  D.sujets.forEach(x => clesDe(x).forEach(k => (D.freres[k] ||= []).push(x)));
   identifier();
   if (gere() && !ESSAI) {
     const r = (await lire('_grist_ACLResources') || []).filter(r => REGLES.some(g => g[0] === r.tableId) && r.colIds === '*'), l = await lire('_grist_ACLRules') || [];
@@ -298,7 +300,14 @@ const complet = s => s.Nom && s.jours.length > 0 && s.jours.every(([d, n]) => d 
 const auteur = x => { const a = D.acces.find(p => mail(p.Email) === mail(x.Auteur)); return a ? nomP(a) : x.Auteur || 'Historique'; };
 const eleves = x => D.acces.find(p => mail(p.Email) === mail(x.Auteur))?.Eleves_site || '';
 const annees = x => [...new Set(x.pass.map(p => p.s))].sort((a, b) => b - a);
-const interdit = (x, p) => p.sites.includes(String(eleves(x)));
+const clesDe = x => x.Type === 'mot' ? ['mot ' + norm(x.Titre)] : (x.Empreinte || '').split(' ').filter(Boolean);
+/* Où un sujet est-il déjà passé ? Session + paquet -> sites, d'après D.lieux ({2026:{M:['Nantes']}}). */
+const lieuxDe = (s, p) => D.lieux[s]?.[p] || [];
+const memeLieu = (a, b) => { const x = ' ' + norm(a) + ' ', y = ' ' + norm(b) + ' '; return x.trim() !== '' && y.trim() !== '' && (x.includes(y) || y.includes(x)); };
+const passages = x => { const l = new Set([x]); clesDe(x).forEach(k => (D.freres[k] || []).forEach(y => l.add(y))); return [...l].flatMap(y => y.pass); };
+const dejaLa = (x, p, depuis) => passages(x).filter(q => q.s >= depuis && lieuxDe(q.s, q.p).some(n => p.sites.some(s => memeLieu(n, nomSite(s)))));
+const bloque = (x, p) => D.reglages.bloc > 0 && dejaLa(x, p, D.session - D.reglages.bloc).length > 0;
+const interdit = (x, p) => p.sites.includes(String(eleves(x))) || bloque(x, p);
 const disponible = x => x.Etat === 'valide' || x.Etat === 'ancien' && (x.Repris || D.reglages.anciens && Math.max(0, ...annees(x)) <= D.session - D.reglages.recul);
 const touche = (p, q) => p.sites.some(s => q.sites.includes(s));
 function journees() {   // un paquet par date : les sites qui passent le même jour ont le même
@@ -314,12 +323,13 @@ const revient = () => Object.entries(usages()).filter(([, u]) => u.some((p, i) =
 function repartition() {
   const {nb, mx} = D.reglages, P = journees().map(p => ({...p, ids:[]}));
   for (const t in TYPES) {
+    const vu = new Map(), vieux = (x, p) => { const k = x.id + '|' + p.Jour; if (!vu.has(k)) vu.set(k, [interdit(x, p), dejaLa(x, p, 0).length > 0]); return vu.get(k); };
     const l = D.sujets.filter(x => x.Type === t && disponible(x)).map(x => ({x, u:[], h:Math.random()}));
     const ordre = [...P].sort((a, b) => b.sites.length - a.sites.length);   // les plus contraints d'abord
     for (let i = 0; i < nb[t]; i++) for (const p of ordre) {
       // de préférence jamais vu sur ces sites, nouveau plutôt qu'ancien, puis le moins utilisé
-      const q = l.filter(o => o.u.length < mx[t] && !o.u.includes(p) && !interdit(o.x, p))
-        .map(o => ({o, k:o.u.filter(y => touche(y, p)).length * 100 + (o.x.Etat === 'ancien' && !o.x.Repris ? 20 : 0) + o.u.length + o.h})).sort((a, b) => a.k - b.k)[0];
+      const q = l.filter(o => o.u.length < mx[t] && !o.u.includes(p) && !vieux(o.x, p)[0])
+        .map(o => ({o, k:o.u.filter(y => touche(y, p)).length * 100 + (vieux(o.x, p)[1] ? 50 : 0) + (o.x.Etat === 'ancien' && !o.x.Repris ? 20 : 0) + o.u.length + o.h})).sort((a, b) => a.k - b.k)[0];
       if (q) { q.o.u.push(p); p.ids.push(q.o.x.id); }
     }
   }
@@ -384,7 +394,7 @@ valider() {
   <div class="row" style="margin-bottom:14px"><label style="margin:0">Type<select id="ft" data-c="ft">${opts([['', 'Tous'], ...Object.entries(TYPES).map(([k, v]) => [k, v.nom])], S.ft)}</select></label>${S.f === 'ancien' ? `<label style="margin:0">Session<select id="an" data-c="an">${opts([[0, 'Toutes'], ...ans.map(a => [a, a])], S.an)}</select></label><span class="m">« Reprendre » réutilise un ancien sujet en ${D.session}.</span>` : ''}</div>
   <div class="scroll"><table><thead><tr><th>Sujet</th><th>Proposé par</th><th>Contrôle</th><th>État</th><th></th></tr></thead><tbody>${vus.map(x => { const j = x.Etat !== 'ancien' && jumeau(x), ok = conforme(x); return `<tr><td><b>${esc(x.Titre || code(x))}</b><div class="m">${code(x)} · ${TYPES[x.Type].un}</div>${lecture(x)}</td><td>${esc(auteur(x))}${eleves(x) ? `<div class="m">élèves : ${esc(nomSite(eleves(x)))}</div>` : ''}</td>
    <td>${x.Duree ? tag(ok ? 'ok' : 'no', duree(x.Duree) + (ok ? '' : x.Duree > TYPES[x.Type].max ? ' : trop long' : ' : trop court')) : tag('ok', 'conforme')}${j ? `<div class="m">Même sujet que ${code(j)}${annees(j).length ? ', passé en ' + annees(j).join(', ') : ''}</div>` : ''}</td>
-   <td>${x.Etat === 'ancien' ? x.pass.length ? annees(x).map(a => tag('', `${a}${x.pass.some(p => p.s === a && p.p) ? ' : ' + x.pass.filter(p => p.s === a).map(p => esc(p.p)).join(', ') : ''}`)).join(' ') : tag('', 'Ancien sujet') : tag(...ETATS[x.Etat] || ['', x.Etat])}${x.Repris ? ' ' + tag('ok', 'Repris en ' + D.session) : ''}</td>
+   <td>${x.Etat === 'ancien' ? x.pass.length ? annees(x).map(a => tag('', `${a}${x.pass.some(p => p.s === a && p.p) ? ' : ' + x.pass.filter(p => p.s === a).map(p => esc(p.p + (lieuxDe(a, p.p).length ? ' (' + lieuxDe(a, p.p).join(', ') + ')' : ''))).join(', ') : ''}`)).join(' ') : tag('', 'Ancien sujet') : tag(...ETATS[x.Etat] || ['', x.Etat])}${x.Repris ? ' ' + tag('ok', 'Repris en ' + D.session) : ''}</td>
    <td><span class="row" style="gap:6px">${boutonLire(x)}${x.Etat === 'ancien' ? `<button class="btn s ${x.Repris ? '' : 'p'}" data-a="reprendre" data-id="${x.id}">${x.Repris ? 'Ne plus reprendre' : 'Reprendre'}</button>` : (x.Etat !== 'valide' ? `<button class="btn s" data-a="etat" data-k="valide" data-id="${x.id}">Valider${ok ? '' : ' quand même'}</button>` : '') + (x.Etat !== 'ecarte' ? `<button class="btn s" data-a="etat" data-k="ecarte" data-id="${x.id}">Écarter</button>` : '')}</span></td></tr>`; }).join('') || '<tr><td colspan="5" class="m">Aucun sujet ici.</td></tr>'}</tbody></table></div>${l.length > 200 ? `<p class="m">Les 200 premiers sont affichés, sur ${l.length}. Choisissez un type ou une session pour voir les autres.</p>` : ''}`;
 },
 repartir() {
@@ -395,9 +405,11 @@ repartir() {
    <p class="m" style="margin-top:8px">${J.length} jour(s) d'épreuve, toutes académies confondues, donc ${J.length} paquet(s). Les sites qui passent le même jour reçoivent le même paquet.${g ? '' : ' La répartition est lancée par l\'IA-IPR qui gère l\'application.'}</p>
    ${change ? '<div class="msg no">Des sites ou des dates ont changé depuis la dernière répartition. Il faut la refaire.</div>' : ''}${inc.length ? `<div class="msg wa">Pas encore complet : ${esc(inc.join(', '))}. Il est possible de répartir quand même et de recommencer plus tard.</div>` : ''}
    ${g ? `<label class="ck"><input type="checkbox" id="anciens" data-c="anciens" ${R.anciens ? 'checked' : ''}><span>Compléter avec d'anciens sujets, si les nouveaux ne suffisent pas</span></label>${R.anciens ? `<label style="max-width:260px">Passés il y a au moins<select id="recul" data-c="recul">${opts([1, 2, 3, 4, 5].map(n => [n, `${n} an${n > 1 ? 's' : ''} (${D.session - n} ou avant)`]), R.recul)}</select></label>` : ''}
+   <label style="max-width:420px">Ne pas redonner sur un même site un sujet passé en<select id="bloc" data-c="bloc">${opts([[1, String(D.session - 1)], ...[2, 3, 4, 5].map(n => [n, `${D.session - n} à ${D.session - 1}`]), [0, 'aucune année (pas de blocage)']], R.bloc)}</select></label>
    <div class="four" style="margin:14px 0 0">${Object.entries(TYPES).map(([t, v]) => `<div><h3>${v.nom}</h3>${champ('Nombre par paquet', 'number', 'nb-' + t, R.nb[t], `data-c="nb" data-t="${t}" min="0" max="30"`)}${champ('Paquets au plus par sujet', 'number', 'mx-' + t, R.mx[t], `data-c="mx" data-t="${t}" min="1" max="20"`)}</div>`).join('')}</div>` : ''}</div>
   <div class="four">${Object.entries(TYPES).map(([t, v]) => { const d = D.sujets.filter(x => x.Type === t && disponible(x)).length, b = Math.ceil(J.length * R.nb[t] / R.mx[t]); return `<div class="stat ${d < b ? 'ko' : ''}"><b>${d}</b><div class="m">${v.nom} : sujets disponibles. Minimum nécessaire : ${b}.</div></div>`; }).join('')}</div>
   ${P.length ? `${m ? `<div class="msg no" style="margin:0 0 14px">${m} place(s) sans sujet possible (en rouge). Validez d'autres propositions, ou acceptez qu'un sujet serve dans plus de paquets.</div>` : `<div class="msg ok" style="margin:0 0 14px">${P.length} paquets complets.</div>`}
+  ${controleSites()}
   ${rv.length ? `<div class="msg wa" style="margin:0 0 14px">${rv.length} sujet(s) reviennent deux jours différents sur un même site : ${rv.slice(0, 8).map(code).join(', ')}${rv.length > 8 ? '…' : ''}</div>` : '<div class="msg ok" style="margin:0 0 14px">Aucun sujet ne revient deux fois sur un même site.</div>'}
   ${P.map(p => `<div class="card"><div class="row"><h2>Paquet ${esc(p.Nom)}</h2><b>${jour(p.Jour)}</b>${p.sites.map(s => tag('br', esc(nomSite(s)))).join('')}</div>${Object.entries(TYPES).map(([t, v]) => { const c = contenu(p, t); return `<div class="pq"><span class="m">${v.nom}</span><div>${c.map(i => `<button class="code" data-a="changer" data-id="${p.id}" data-i="${i}" title="${esc(sujet(i).Titre)}" aria-label="Changer ${code(sujet(i))}" ${g ? '' : 'disabled'}>${t === 'mot' ? esc(sujet(i).Titre) : i}${sujet(i).Etat === 'ancien' ? `<small> · ${annees(sujet(i))[0] || 'ancien'}</small>` : ''}</button>`).join('')}${Array(Math.max(0, R.nb[t] - c.length)).fill(`<button class="code vide" data-a="changer" data-id="${p.id}" data-t="${t}" aria-label="Chercher un sujet" ${g ? '' : 'disabled'}>?</button>`).join('')}</div></div>`; }).join('')}</div>`).join('')}<p class="m">Cliquez sur un sujet pour le remplacer par un autre. Le titre s'affiche au survol. Une année signale un ancien sujet.</p>` : ''}`;
 },
@@ -425,7 +437,7 @@ importer() {
    ${I ? `<div class="msg ${I.fini ? 'ok' : 'br'}" role="status"><b id="impetat">${I.fini ? 'Import terminé.' : `En cours : ${I.i} sur ${I.n}`}</b><p>${I.ajout} ajouté(s), ${I.connu} déjà connu(s), ${I.q.length} à vérifier, ${I.ko.length} non importé(s).</p>${I.fini ? '' : '<p class="m">Gardez cette page ouverte.</p>'}</div>` : ''}
    ${I?.q.length && I.fini ? `<h3 style="margin-top:18px">Est-ce la même musique ?</h3>${I.q.map((q, i) => `<div class="env"><p><b>${esc(q.e.titre)}</b> <span class="m">(${q.e.an}${q.e.p ? ', paquet ' + esc(q.e.p) : ''}, ${duree(q.d)})</span></p><p>ressemble à <b>${esc(q.x.Titre)}</b> <span class="m">(${annees(q.x).join(', ')}, ${duree(q.x.Duree)})</span></p><p class="row" style="margin-top:8px"><button class="btn s p" data-a="meme" data-i="${i}">C'est la même</button><button class="btn s" data-a="differente" data-i="${i}">Garder les deux</button></p></div>`).join('')}` : ''}
    ${I?.ko.length ? `<details style="margin-top:14px"><summary>Fichiers non importés (${I.ko.length})</summary><ul>${I.ko.slice(0, 100).map(k => `<li>${esc(k[0])} : ${esc(k[1])}</li>`).join('')}</ul></details>` : ''}</div>
-  <div class="card"><h2>Historique actuel</h2>${ans.length ? `<div class="scroll" style="margin:12px 0"><table><thead><tr><th>Session</th>${Object.values(TYPES).map(t => `<th>${t.nom}</th>`).join('')}</tr></thead><tbody>${ans.map(a => `<tr><td><b>${a}</b></td>${Object.keys(TYPES).map(t => `<td>${H.filter(x => x.Type === t && annees(x).includes(a)).length}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<p style="margin:8px 0">Aucun ancien sujet pour le moment.</p>'}<p class="m">Place utilisée par les fichiers : environ ${Math.round(tot / 1e6)} Mo. Grist annonce une limite de 1 000 Mo par document.</p></div>`;
+  <div class="card"><h2>Historique actuel</h2>${ans.length ? `<div class="scroll" style="margin:12px 0"><table><thead><tr><th>Session</th>${Object.values(TYPES).map(t => `<th>${t.nom}</th>`).join('')}</tr></thead><tbody>${ans.map(a => `<tr><td><b>${a}</b></td>${Object.keys(TYPES).map(t => `<td>${H.filter(x => x.Type === t && annees(x).includes(a)).length}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<p style="margin:8px 0">Aucun ancien sujet pour le moment.</p>'}<p class="m">Place utilisée par les fichiers : environ ${Math.round(tot / 1e6)} Mo. Grist annonce une limite de 1 000 Mo par document.</p></div>${lieuxH()}`;
 },
 reglages() {
   const ia = D.acces.filter(a => a.Role === 'IA-IPR');
@@ -436,6 +448,21 @@ reglages() {
    ${champ('Lien du document Grist, à joindre aux mails', 'url', 'lien', D.lien, 'data-c="lien"')}</div>
   <div class="card"><h2>Fin de session</h2><p class="m" style="margin-top:8px">Après les épreuves : les sujets utilisés en ${D.session} rejoignent l'historique, et les paquets sont vidés pour ${D.session + 1}.</p><p style="margin-top:12px"><button class="btn s" data-a="sur" data-k="clore">Clore la session ${D.session}</button></p>${confirmer('clore', 'Les paquets, les ouvertures et les dates des sites seront effacés. Les sujets et les coordonnateurs sont conservés. Continuer ?', 'clore')}</div>`;
 }};
+/* Après une répartition : aucun sujet récent ne doit être revenu sur son site, et chaque site de l'historique doit être reconnu. */
+function controleSites() {
+  const R = D.reglages; if (!R.bloc) return '';
+  const an = R.bloc === 1 ? `en ${D.session - 1}` : `de ${D.session - R.bloc} à ${D.session - 1}`, l = Array.from({length:R.bloc}, (_, i) => D.session - 1 - i);
+  const mal = D.paquets.flatMap(p => p.ids.map(sujet).filter(x => x && bloque(x, p)).map(x => `${code(x)} (paquet ${esc(p.Nom)})`));
+  const sans = l.flatMap(s => [...new Set(D.sujets.flatMap(x => x.pass.filter(q => q.s === s && !lieuxDe(s, q.p).length).map(q => q.p || '?')))].map(p => `${s} paquet ${esc(p)}`));
+  const neufs = D.paquets.length ? [...new Set(D.paquets.flatMap(p => p.sites))].map(nomSite).filter(n => !Object.values(D.lieux).some(y => Object.values(y).flat().some(m => memeLieu(m, n)))) : [];
+  return (mal.length ? `<div class="msg no" style="margin:0 0 14px">${mal.length} sujet(s) déjà passé(s) sur le même site ${an} : ${mal.slice(0, 6).join(', ')}${mal.length > 6 ? '…' : ''}. Refaites la répartition.</div>` : sans.length ? '' : `<div class="msg ok" style="margin:0 0 14px">Aucun sujet passé ${an} ne revient sur le même site.</div>`)
+    + (sans.length ? `<div class="msg wa" style="margin:0 0 14px">Sites inconnus pour : ${sans.slice(0, 8).join(', ')}. Complétez-les dans « Historique », sinon ces sujets ne sont pas bloqués.</div>` : '')
+    + (neufs.length ? `<div class="msg wa" style="margin:0 0 14px">Aucun passage connu pour : ${neufs.map(esc).join(', ')}. Si ce site a déjà accueilli l'épreuve, écrivez son nom comme dans « Historique ».</div>` : '');
+}
+function lieuxH() {
+  const c = {}; Object.entries(D.lieux).forEach(([s, l]) => Object.keys(l).forEach(p => (c[s] ||= new Set()).add(p))); D.sujets.forEach(x => x.pass.forEach(q => { if (q.p) (c[q.s] ||= new Set()).add(q.p); }));
+  return `<div class="card"><h2>Où sont passés les paquets ?</h2><p class="m" style="margin-top:8px">Ces sites servent à ne pas redonner un sujet au même endroit. Séparez les sites par une virgule. Ils sont remplis tout seuls quand vous cliquez sur « Clore la session ».</p>${Object.keys(c).sort((a, b) => b - a).map(s => `<div class="env"><h3>${s}</h3><div class="cog">${[...c[s]].sort().map(p => `<label>Paquet ${esc(p)}<input id="lieu-${s}-${esc(p)}" data-c="lieu" data-s="${s}" data-p="${esc(p)}" autocomplete="off" value="${esc(lieuxDe(s, p).join(', '))}"></label>`).join('')}</div></div>`).join('') || '<p style="margin-top:8px">Aucun paquet pour le moment.</p>'}</div>`;
+}
 const paquetsDe = k => k ? D.paquets.filter(p => p.sites.includes(String(k))) : [];
 const texteMail = k => `Bonjour,
 
@@ -562,7 +589,7 @@ const A = {
   clore() {
     S.sur = ''; const u = usages(), act = [];
     for (const x of D.sujets) { const p = u[x.id]; if (p) act.push(maj('Sujets', x.id, {Etat:'ancien', Repris:false, Passages:JSON.stringify([...x.pass, ...p.map(q => ({s:D.session, p:q.Nom}))])})); else if (x.Repris) act.push(maj('Sujets', x.id, {Repris:false})); }
-    agir([...act, ...D.paquets.map(p => retrait('Paquets', p.id)), ...D.ouvertures.map(o => retrait('Ouvertures', o.id)), ...D.sites.map(s => maj('Sites', s.id, {Jours:'[]'})), parametre('session', D.session + 1)], 'Session close');
+    agir([...act, ...D.paquets.map(p => retrait('Paquets', p.id)), ...D.ouvertures.map(o => retrait('Ouvertures', o.id)), ...D.sites.map(s => maj('Sites', s.id, {Jours:'[]'})), parametre('lieux', {...D.lieux, [D.session]:Object.fromEntries(D.paquets.map(p => [p.Nom, p.sites.map(nomSite)]))}), parametre('session', D.session + 1)], 'Session close');
   }
 };
 const feuille = (p, mots, k) => `<!doctype html><meta charset="utf-8"><title>Paquet ${esc(p.Nom)}</title><style>body{font:16px/1.5 Arial,sans-serif;margin:24px}div.m{border:1px dashed #888;padding:26px;text-align:center;font-size:30px;break-inside:avoid}section{break-after:page}</style><section><p>Bac S2TMD Danse · ${esc(nomSite(k))} · ${jour(p.Jour)} · paquet ${esc(p.Nom)} · mots à découper</p>${mots.map(m => `<div class="m">${esc(m)}</div>`).join('')}</section><h1>Liste des sujets, paquet ${esc(p.Nom)}</h1><p>Document confidentiel, pour le jury.</p>${Object.entries(TYPES).map(([t, v]) => `<h2>${v.nom}</h2><ol ${t === 'photo' ? 'type="A"' : ''}>${contenu(p, t).map(i => `<li>${esc(sujet(i).Titre)}${sujet(i).Duree ? ' (' + duree(sujet(i).Duree) + ')' : ''}</li>`).join('')}</ol>`).join('')}`;
@@ -572,6 +599,7 @@ function lireChemin(ch) {
   const b = norm(ch), nom = ch.split('/').pop(), p = ch.normalize('NFC').match(/(?:liste|paquet)\s+([A-Z])(?![A-Za-zÀ-ÿ])/i), a = [...ch.matchAll(/(?<!\d)(20[12]\d)(?!\d)/g)].pop(), ext = nom.split('.').pop().toLowerCase();
   const base = {nom, ext, p:p ? p[1].toUpperCase() : '', an:a ? +a[1] : S.impAn || 0};
   if (/^(wav|mp3|m4a|aac|aif|aiff|flac|ogg|wma)$/.test(ext)) return {...base, type:/analyse/.test(b) ? 'analyse' : /impro/.test(b) ? 'impro' : '', titre:nom.replace(/\.[^.]+$/, '').normalize('NFC').replace(/^\s*(extrait|piste|plage)?\s*n?°?\s*\d{1,2}\s*[-_.):]*\s*/i, '').replace(/_/g, ' ').trim() || nom};
+  if (ext === 'json') return {...base, type:'lieux'};
   if (ext === 'docx' && /theme|inducteur/.test(b)) return {...base, type:'liste'};
   return {...base, type:null};
 }
@@ -580,6 +608,20 @@ function ressemble(a, b) {
   const x = mots(a), y = mots(b); if (!x.length || !y.length) return false;
   const [c, l] = x.length <= y.length ? [x, y] : [y, x], n = c.filter(m => l.some(k => k === m || Math.min(k.length, m.length) >= 4 && (k.startsWith(m) || m.startsWith(k)))).length;
   return n / c.length >= .6 && (n > 1 || l.length <= 2);
+}
+/* Fichier préparé : sites de chaque paquet, et photos enregistrées en deux versions à réunir. */
+async function lireLieux(d) {
+  if (d?.app !== 's2tmd-lieux') throw new Error('fichier non reconnu');
+  for (const s in d.lieux) D.lieux[s] = {...D.lieux[s], ...d.lieux[s]};
+  const act = [parametre('lieux', D.lieux)], par = h => D.sujets.find(y => y.Etat === 'ancien' && (y.Empreinte || '').split(' ').includes(h));
+  for (const [a, b] of d.memes || []) {
+    const x = par(a), y = par(b); if (!x || !y || x === y) continue;
+    y.pass.forEach(q => { if (!x.pass.some(r => r.s === q.s && r.p === q.p)) x.pass.push(q); }); x.Empreinte += ' ' + y.Empreinte;
+    act.push(maj('Sujets', x.id, {Passages:JSON.stringify(x.pass), Empreinte:x.Empreinte, Repris:!!(x.Repris || y.Repris)}), retrait('Sujets', y.id));
+    D.paquets.filter(p => p.ids.includes(y.id)).forEach(p => act.push(maj('Paquets', p.id, {Contenu:contenuDe([...new Set(p.ids.map(i => i === y.id ? x.id : i))])})));
+    D.sujets = D.sujets.filter(s => s !== y);
+  }
+  await api.applyUserActions(act); await charger();
 }
 const passage = (x, e) => x.pass.some(p => p.s === e.an && p.p === e.p) ? [] : (x.pass.push({s:e.an, p:e.p}), [maj('Sujets', x.id, {Passages:JSON.stringify(x.pass)})]);
 async function nouvelAncien(e, h) {   // e : {type, titre, an, p, fichier | octets, nom}
@@ -598,7 +640,7 @@ async function importer(fichiers) {
     try { const z = await ouvrirZip(await f.arrayBuffer()); for (const n of z.noms) if (!n.endsWith('/') && !n.startsWith('__MACOSX')) F.push([n, new File([await z.lire(n)], n.split('/').pop())]); }
     catch (e) { return toast('Ce fichier .zip ne peut pas être lu.', 6000); }
   }
-  F.sort((a, b) => a[0].localeCompare(b[0], 'fr'));
+  F.sort((a, b) => /\.json$/i.test(a[0]) - /\.json$/i.test(b[0]) || a[0].localeCompare(b[0], 'fr'));   // les sites en dernier
   const L = F.filter(([, f]) => !/^[.~]/.test(f.name)).map(([ch, f]) => ({...lireChemin(ch), fichier:f})), I = S.imp = {i:0, n:L.length, ajout:0, connu:0, q:[], ko:[], fini:false};
   dessiner();
   const ranger = async (e, h) => {
@@ -611,6 +653,7 @@ async function importer(fichiers) {
     I.i++; const el = $('impetat'); if (el) el.textContent = `En cours : ${I.i} sur ${I.n}`;
     try {
       if (e.type === null) { if (!/^(ds_store|ini|db)$/.test(e.ext)) I.ko.push([e.nom, e.ext === 'docx' || e.ext === 'doc' ? 'liste non lue, les titres viennent des noms de fichiers' : 'type de fichier non pris en charge']); continue; }
+      if (e.type === 'lieux') { await lireLieux(json(await e.fichier.text(), null)); I.connu++; continue; }
       if (!e.an) { I.ko.push([e.nom, 'année introuvable : indiquez-la au-dessus et recommencez']); continue; }
       if (!e.type) { I.ko.push([e.nom, 'le dossier ne dit pas « impro » ou « analyse »']); continue; }
       const buf = await e.fichier.arrayBuffer();
@@ -658,6 +701,8 @@ const C = {
   },
   dossierimp(e) { if (e.files.length) importer(e.files); },
   anciens(e) { reglage(r => r.anciens = e.checked); }, recul(e) { reglage(r => r.recul = +e.value); },
+  bloc(e) { reglage(r => r.bloc = +e.value); },
+  lieu(e) { const {s, p} = e.dataset; D.lieux[s] = {...D.lieux[s], [p]:e.value.split(/[,;]/).map(t => t.trim()).filter(Boolean)}; agir([parametre('lieux', D.lieux)]); },
   nb(e) { reglage(r => r.nb[e.dataset.t] = Math.max(0, +e.value || 0)); }, mx(e) { reglage(r => r.mx[e.dataset.t] = Math.max(1, +e.value || 1)); },
   lien(e) { const v = e.value.trim(); if (v && !/^https:\/\//.test(v)) return toast('Le lien doit commencer par https://'); agir([parametre('lien', v)], 'Lien enregistré'); }
 };
