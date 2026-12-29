@@ -268,14 +268,14 @@ async function lireThemes(buf) {
   const mots = [];
   for (const tr of doc.getElementsByTagName('w:tr')) {
     const c = [...tr.getElementsByTagName('w:tc')].map(tc => [...tc.getElementsByTagName('w:t')].map(t => t.textContent).join('').trim());
-    if (c.length >= 2 && /^\d+$/.test(c[0]) && c[1] && !/^photo\b/i.test(c[1])) mots.push(c[1]);
+    if (c.length >= 2 && /^\d*\.?$/.test(c[0]) && c[1] && !/^photo\b/i.test(c[1])) mots.push(c[1]);
   }
   const photos = [], vues = new Set();
   for (const e of doc.getElementsByTagName('*')) {
     const id = e.nodeName === 'a:blip' ? e.getAttribute('r:embed') : e.nodeName === 'v:imagedata' ? e.getAttribute('r:id') : null, n = id && cible[id];
     if (!n || vues.has(n) || !/\.(jpe?g|png)$/i.test(n)) continue; vues.add(n);
     const b = await z.lire('word/' + n.replace(/^\/?(word\/)?/, ''));
-    if (b && b.length > 15000) photos.push({nom:n.split('/').pop(), octets:b});   // les logos sont plus petits
+    if (b && b.length > 10000) photos.push({nom:n.split('/').pop(), octets:b});   // les logos sont plus petits
   }
   return {mots, photos};
 }
@@ -421,7 +421,7 @@ recevoir() {
 importer() {
   const I = S.imp, H = D.sujets.filter(x => x.Etat === 'ancien'), ans = [...new Set(H.flatMap(annees))].sort((a, b) => b - a), tot = D.sujets.reduce((s, x) => s + (x.Taille || 0), 0);
   return `<div class="card"><h2>Importer les années passées</h2><p class="m" style="margin-top:8px">Choisissez un dossier de votre ordinateur, par exemple « musiques impro 2026 ». Le type, l'année et le paquet sont lus dans le nom des dossiers. Commencez par une seule année.</p>
-   <div class="row" style="align-items:flex-end"><label>Année, si elle n'est pas dans le nom du dossier<input type="number" id="impan" min="2015" max="2040" value="${S.impAn || ''}" data-c="impan"></label><label>Dossier à importer<input type="file" id="dossier" data-c="dossierimp" webkitdirectory multiple ${I && !I.fini ? 'disabled' : ''}></label></div>
+   <div class="row" style="align-items:flex-end"><label>Année, si elle n'est pas dans le nom du dossier<input type="number" id="impan" min="2015" max="2040" value="${S.impAn || ''}" data-c="impan"></label><label>Dossier à importer<input type="file" id="dossier" data-c="dossierimp" webkitdirectory multiple ${I && !I.fini ? 'disabled' : ''}></label><label>Ou un fichier .zip<input type="file" id="archive" data-c="dossierimp" accept=".zip" ${I && !I.fini ? 'disabled' : ''}></label></div>
    ${I ? `<div class="msg ${I.fini ? 'ok' : 'br'}" role="status"><b id="impetat">${I.fini ? 'Import terminé.' : `En cours : ${I.i} sur ${I.n}`}</b><p>${I.ajout} ajouté(s), ${I.connu} déjà connu(s), ${I.q.length} à vérifier, ${I.ko.length} non importé(s).</p>${I.fini ? '' : '<p class="m">Gardez cette page ouverte.</p>'}</div>` : ''}
    ${I?.q.length && I.fini ? `<h3 style="margin-top:18px">Est-ce la même musique ?</h3>${I.q.map((q, i) => `<div class="env"><p><b>${esc(q.e.titre)}</b> <span class="m">(${q.e.an}${q.e.p ? ', paquet ' + esc(q.e.p) : ''}, ${duree(q.d)})</span></p><p>ressemble à <b>${esc(q.x.Titre)}</b> <span class="m">(${annees(q.x).join(', ')}, ${duree(q.x.Duree)})</span></p><p class="row" style="margin-top:8px"><button class="btn s p" data-a="meme" data-i="${i}">C'est la même</button><button class="btn s" data-a="differente" data-i="${i}">Garder les deux</button></p></div>`).join('')}` : ''}
    ${I?.ko.length ? `<details style="margin-top:14px"><summary>Fichiers non importés (${I.ko.length})</summary><ul>${I.ko.slice(0, 100).map(k => `<li>${esc(k[0])} : ${esc(k[1])}</li>`).join('')}</ul></details>` : ''}</div>
@@ -592,7 +592,14 @@ async function nouvelAncien(e, h) {   // e : {type, titre, an, p, fichier | octe
   D.sujets.push({...v, id:rep?.retValues?.[0], piece:pieceId(v.Fichier), pass:json(v.Passages, [])}); S.imp.ajout++;
 }
 async function importer(fichiers) {
-  const L = [...fichiers].filter(f => !/^[.~]/.test(f.name)).map(f => ({...lireChemin(f.webkitRelativePath || f.name), fichier:f})), I = S.imp = {i:0, n:L.length, ajout:0, connu:0, q:[], ko:[], fini:false};
+  const F = [];
+  for (const f of fichiers) {
+    if (!/\.zip$/i.test(f.name)) { F.push([f.webkitRelativePath || f.name, f]); continue; }
+    try { const z = await ouvrirZip(await f.arrayBuffer()); for (const n of z.noms) if (!n.endsWith('/') && !n.startsWith('__MACOSX')) F.push([n, new File([await z.lire(n)], n.split('/').pop())]); }
+    catch (e) { return toast('Ce fichier .zip ne peut pas être lu.', 6000); }
+  }
+  F.sort((a, b) => a[0].localeCompare(b[0], 'fr'));
+  const L = F.filter(([, f]) => !/^[.~]/.test(f.name)).map(([ch, f]) => ({...lireChemin(ch), fichier:f})), I = S.imp = {i:0, n:L.length, ajout:0, connu:0, q:[], ko:[], fini:false};
   dessiner();
   const ranger = async (e, h) => {
     const x = D.sujets.find(y => y.Type === e.type && y.Etat === 'ancien' && (h ? (y.Empreinte || '').split(' ').includes(h) : norm(y.Titre) === norm(e.titre)));
